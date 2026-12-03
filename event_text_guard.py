@@ -10,9 +10,11 @@ from telegram.error import TelegramError
 from telegram.ext import ApplicationHandlerStop, CommandHandler, ContextTypes
 
 import event_router
+import logging
 
 EVENT_CHAT_ID = event_router.EVENT_CHAT_ID
 EVENT_TOPIC_ID = event_router.EVENT_TOPIC_ID
+logger = logging.getLogger('event_text_guard')
 
 
 async def _private_event_button(update, context: ContextTypes.DEFAULT_TYPE):
@@ -84,7 +86,40 @@ async def handle_event_topic_text(update, context: ContextTypes.DEFAULT_TYPE):
     if getattr(message, "message_thread_id", None) != EVENT_TOPIC_ID:
         return
 
-    # No Event details, captions, or field responses are ever handled publicly.
+    # Preserve comments and nested replies attached to an approved flyer.
+    # Stop further bot handlers from interpreting a comment as a submission
+    # field, but do not delete the member's message.
+    if message.reply_to_message:
+        try:
+            import event_ocr
+
+            published_ids = {
+                int(row["published_message_id"])
+                for row in event_ocr._approved_rows()
+                if row["published_message_id"]
+            }
+            parent = message.reply_to_message
+            while parent:
+                if (
+                    parent.chat_id == EVENT_CHAT_ID
+                    and int(parent.message_id) in published_ids
+                ):
+                    logger.info(
+                        "Preserving Event flyer reply | user=%s | reply=%s | flyer=%s",
+                        user.id,
+                        message.message_id,
+                        parent.message_id,
+                    )
+                    raise ApplicationHandlerStop
+                parent = getattr(parent, "reply_to_message", None)
+        except ApplicationHandlerStop:
+            raise
+        except Exception:
+            logger.exception(
+                "Could not verify Event reply target; applying existing topic guard"
+            )
+
+    # Non-reply text in the Events topic remains private-workflow only.
     try:
         await message.delete()
     except TelegramError:
