@@ -1535,6 +1535,7 @@ async def handle_event_admin_callback(update, context):
             return
         fields = _fields(row)
         if await _remove_approved_event(context, submission_id):
+            await _republish_events_in_date_order(context)
             await query.answer("Event removed.")
             try:
                 await query.edit_message_text(
@@ -1925,7 +1926,7 @@ async def _republish_events_in_date_order(context, force=False):
 
         for row in rows:
             fields = _fields(row)
-            caption = "📅 <b>EVENT</b>\\n\\n" + _format_fields(fields)
+            caption = "📅 <b>EVENT</b>\n\n" + _format_fields(fields)
             message_id = row["published_message_id"]
 
             # Verify and refresh the existing caption in place. This preserves
@@ -1999,7 +2000,7 @@ async def _republish_events_in_date_order(context, force=False):
         if not rows:
             directory_lines.append("There are no upcoming approved events right now.")
 
-        directory_text = "\\n".join(directory_lines)
+        directory_text = "\n".join(directory_lines)
         directory_id = _get_event_meta("events_directory_message_id")
 
         if directory_id:
@@ -2083,6 +2084,8 @@ async def remove_expired_events(context):
         expired.append(int(row["id"]))
 
     if expired:
+        # Keep the date-sorted directory synchronized after flyer expiry.
+        await _republish_events_in_date_order(context)
         logger.info(
             "Expired Event cleanup complete | removed=%s | topic=%s",
             len(expired),
