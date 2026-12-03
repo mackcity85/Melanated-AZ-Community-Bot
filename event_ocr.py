@@ -119,6 +119,12 @@ def _init_db():
                     f"ALTER TABLE event_submissions ADD COLUMN {name} {definition}"
                 )
 
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS event_metadata (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )"""
+        )
         conn.commit()
 
 
@@ -1786,10 +1792,9 @@ def _sort_key(row):
     if parsed is None:
         return (2, str(fields.get("date") or "").lower(), int(row["id"]))
 
-    # Sort newest event dates first in the Events topic.
-    # Telegram displays earlier published messages before later ones.
+    # Directory is ordered nearest upcoming date first.
     # Past events are removed by the expiration cleanup before publication.
-    return (0, -parsed.toordinal(), int(row["id"]))
+    return (0, parsed.toordinal(), int(row["id"]))
 
 
 def _approved_rows():
@@ -1846,16 +1851,39 @@ async def _saved_event_publications_exist(context, rows):
     return True
 
 
+def _get_event_meta(key):
+    with _db() as conn:
+        row = conn.execute(
+            "SELECT value FROM event_metadata WHERE key=?",
+            (str(key),),
+        ).fetchone()
+    return row["value"] if row else None
+
+
+def _set_event_meta(key, value):
+    with _db() as conn:
+        conn.execute(
+            "INSERT INTO event_metadata(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (str(key), str(value)),
+        )
+        conn.commit()
+
+
 async def _republish_events_in_date_order(context, force=False):
-    """Rebuild approved Events nearest-first; skip startup rebuild when already ordered."""
+    """
+    Refresh the date-sorted directory without replacing existing event flyers.
+
+    Existing flyer message IDs remain stable so member replies stay attached.
+    The force argument is retained for older callers; it no longer causes
+    destructive reposting.
+    """
     async with _event_rebuild_lock:
         approved_rows = _approved_rows()
         today = datetime.now(ARIZONA_TZ).date()
         rows = []
         expired_rows = []
 
-        # Never allow an already-passed Event to be reposted during a rebuild.
-        # This is important on startup and after an approved Event is edited.
         for row in approved_rows:
             event_date = _parse_event_end_date(_fields(row).get("date"))
             if event_date is not None and event_date < today:
@@ -1863,6 +1891,8 @@ async def _republish_events_in_date_order(context, force=False):
             else:
                 rows.append(row)
 
+        # Expiration is an intentional removal; ordinary resorting never
+        # deletes an active flyer.
         for row in expired_rows:
             published_id = row["published_message_id"]
             if published_id:
@@ -1873,182 +1903,142 @@ async def _republish_events_in_date_order(context, force=False):
                     )
                 except TelegramError:
                     logger.info(
-                        "Expired Event publication already gone | submission=%s | message=%s",
-                        row["id"],
-                        published_id,
+                        "Expired Event flyer already gone | submission=%s | message=%s",
+                        row["id"], published_id,
                     )
             with _db() as conn:
                 conn.execute(
-                    "UPDATE event_submissions SET status='expired', published_message_id=NULL, updated_at=? WHERE id=? AND status='approved'",
+                    "UPDATE event_submissions SET status='expired', "
+                    "published_message_id=NULL, updated_at=? "
+                    "WHERE id=? AND status='approved'",
                     (_now(), int(row["id"])),
                 )
                 conn.commit()
 
         rows = sorted(rows, key=_sort_key)
-
-        # Telegram message IDs increase in the order messages were published.
-        # If every approved Event already has a publication and those IDs are
-        # increasing in the desired order, startup must not repost the flyers.
-        # Admin edits/approvals pass force=True so edited content is refreshed.
-        published_ids = [
-            int(row["published_message_id"])
-            for row in rows
-            if row["published_message_id"]
+        internal_chat_id = str(abs(EVENT_CHAT_ID))[3:]
+        directory_lines = [
+            "📌 <b>MELANATED AZ — UPCOMING EVENTS</b>",
+            "<i>Events are listed by date. Reply directly to a flyer to keep the conversation with that event.</i>",
+            "",
         ]
-        already_ordered = (
-            len(published_ids) == len(rows)
-            and all(
-                published_ids[index] < published_ids[index + 1]
-                for index in range(len(published_ids) - 1)
-            )
-        )
-        if rows and already_ordered and not force:
-            try:
-                publications_exist = await _saved_event_publications_exist(context, rows)
-            except TelegramError:
-                logger.exception(
-                    "Could not verify saved Event publications; aborting startup rebuild safely | topic=%s",
-                    EVENT_TOPIC_ID,
+
+        for row in rows:
+            fields = _fields(row)
+            caption = "📅 <b>EVENT</b>\\n\\n" + _format_fields(fields)
+            message_id = row["published_message_id"]
+
+            # Verify and refresh the existing caption in place. This preserves
+            # the original flyer message and every reply beneath it.
+            if message_id:
+                try:
+                    await context.bot.edit_message_caption(
+                        chat_id=EVENT_CHAT_ID,
+                        message_id=int(message_id),
+                        caption=caption,
+                        parse_mode="HTML",
+                    )
+                except BadRequest as exc:
+                    error_text = str(exc).lower()
+                    if "message is not modified" in error_text or "message not modified" in error_text:
+                        pass
+                    elif (
+                        "message to edit not found" in error_text
+                        or "message not found" in error_text
+                        or "message_id_invalid" in error_text
+                    ):
+                        logger.warning(
+                            "Approved Event flyer missing; restoring only that flyer | submission=%s | message=%s",
+                            row["id"], message_id,
+                        )
+                        message_id = None
+                    else:
+                        raise
+
+            # A missing publication is restored individually. All other
+            # active flyers retain their original Telegram message IDs.
+            if not message_id:
+                if row["media_type"] == "photo":
+                    published = await context.bot.send_photo(
+                        chat_id=EVENT_CHAT_ID,
+                        message_thread_id=EVENT_TOPIC_ID,
+                        photo=row["file_id"],
+                        caption=caption,
+                        parse_mode="HTML",
+                    )
+                else:
+                    published = await context.bot.send_video(
+                        chat_id=EVENT_CHAT_ID,
+                        message_thread_id=EVENT_TOPIC_ID,
+                        video=row["file_id"],
+                        caption=caption,
+                        parse_mode="HTML",
+                    )
+                message_id = int(published.message_id)
+                _update_submission(
+                    int(row["id"]),
+                    status="approved",
+                    published_message_id=message_id,
                 )
-                raise
 
-            if publications_exist:
-                logger.info(
-                    "Events already published and verified; startup rebuild skipped | count=%s | topic=%s",
-                    len(rows),
-                    EVENT_TOPIC_ID,
-                )
-                return
-
-            logger.warning(
-                "One or more saved Event publications are missing; starting atomic flyer recovery | count=%s | topic=%s",
-                len(rows),
-                EVENT_TOPIC_ID,
+            event_name = html.escape(str(fields.get("event") or "Untitled event"))
+            date_text = html.escape(str(fields.get("date") or "Date not provided"))
+            time_text = html.escape(str(fields.get("time") or "Time not provided"))
+            location_text = html.escape(str(fields.get("location") or ""))
+            flyer_url = (
+                f"https://t.me/c/{internal_chat_id}/"
+                f"{EVENT_TOPIC_ID}/{int(message_id)}"
             )
-
-        if expired_rows:
-            logger.info(
-                "Expired Events removed before rebuild | removed=%s | topic=%s",
-                len(expired_rows),
-                EVENT_TOPIC_ID,
+            details = f"{date_text} · {time_text}"
+            if location_text:
+                details += f" · {location_text}"
+            directory_lines.append(
+                f'• <a href="{flyer_url}">{event_name}</a> — {details}'
             )
 
         if not rows:
-            return
+            directory_lines.append("There are no upcoming approved events right now.")
 
-        # Stage the complete replacement set first. If any send fails, remove
-        # only the newly created messages and leave the current public Events
-        # untouched. This prevents a restart/API hiccup from erasing flyers.
-        staged = []
-        try:
-            for index, row in enumerate(rows):
-                fields = _fields(row)
-                caption = (
-                    "📅 <b>EVENT</b>\n\n"
-                    + _format_fields(fields)
-                )
+        directory_text = "\\n".join(directory_lines)
+        directory_id = _get_event_meta("events_directory_message_id")
 
-                # Pace rebuild sends so a restart cannot trip Telegram flood control.
-                # If Telegram still returns RetryAfter, wait exactly as requested and retry.
-
-                if index > 0:
-                    await asyncio.sleep(5)
-
-                # Telegram can take longer than the default HTTPX read timeout
-                # when rebuilding several existing flyers. Use a longer read timeout
-                # for this startup/admin rebuild only. The staged rebuild remains
-                # atomic: no old Event publication is deleted until every new send
-                # succeeds.
-                while True:
-                    try:
-                        if row["media_type"] == "photo":
-                            published = await context.bot.send_photo(
-                                chat_id=EVENT_CHAT_ID,
-                                message_thread_id=EVENT_TOPIC_ID,
-                                photo=row["file_id"],
-                                caption=caption,
-                                parse_mode="HTML",
-                                connect_timeout=15,
-                                write_timeout=60,
-                                read_timeout=60,
-                                pool_timeout=15,
-                            )
-                        else:
-                            published = await context.bot.send_video(
-                                chat_id=EVENT_CHAT_ID,
-                                message_thread_id=EVENT_TOPIC_ID,
-                                video=row["file_id"],
-                                caption=caption,
-                                parse_mode="HTML",
-                                connect_timeout=15,
-                                write_timeout=60,
-                                read_timeout=60,
-                                pool_timeout=15,
-                            )
-                        break
-                    except RetryAfter as exc:
-                        retry_seconds = max(1, int(getattr(exc, "retry_after", 1)))
-                        logger.warning(
-                            "Telegram flood control during Event rebuild | submission=%s | retry_in=%ss",
-                            row["id"], retry_seconds,
-                        )
-                        await asyncio.sleep(retry_seconds + 1)
-
-                staged.append((row, published.message_id))
-        except Exception:
-            logger.exception(
-                "Event chronological rebuild staging failed | keeping existing publications | staged=%s | expected=%s",
-                len(staged), len(rows),
-            )
-            for _, new_id in staged:
-                try:
-                    await context.bot.delete_message(
-                        chat_id=EVENT_CHAT_ID,
-                        message_id=int(new_id),
-                    )
-                except TelegramError:
-                    logger.exception(
-                        "Could not clean staged Event publication after rebuild failure | message=%s",
-                        new_id,
-                    )
-            raise
-
-        # The complete replacement set exists. Only now remove the old
-        # publications tracked by this Event OCR system.
-        old_ids = {
-            int(row["published_message_id"])
-            for row in rows
-            if row["published_message_id"]
-        }
-        new_ids = {int(new_id) for _, new_id in staged}
-
-        for old_id in old_ids:
-            if old_id in new_ids:
-                continue
+        if directory_id:
             try:
-                await context.bot.delete_message(
+                await context.bot.edit_message_text(
                     chat_id=EVENT_CHAT_ID,
-                    message_id=old_id,
+                    message_id=int(directory_id),
+                    text=directory_text,
+                    parse_mode="HTML",
+                    disable_web_page_preview=True,
                 )
-            except TelegramError:
-                logger.info(
-                    "Prior Event publication already gone | message=%s",
-                    old_id,
-                )
+            except BadRequest as exc:
+                error_text = str(exc).lower()
+                if "message is not modified" in error_text or "message not modified" in error_text:
+                    pass
+                elif (
+                    "message to edit not found" in error_text
+                    or "message not found" in error_text
+                    or "message_id_invalid" in error_text
+                ):
+                    directory_id = None
+                else:
+                    raise
 
-        # Update the database only after the complete replacement set was
-        # successfully created, so a failed rebuild never loses its records.
-        with _db() as conn:
-            for row, new_id in staged:
-                conn.execute(
-                    "UPDATE event_submissions SET published_message_id=?, updated_at=? WHERE id=? AND status='approved'",
-                    (int(new_id), _now(), int(row["id"])),
-                )
-            conn.commit()
+        if not directory_id:
+            directory = await context.bot.send_message(
+                chat_id=EVENT_CHAT_ID,
+                message_thread_id=EVENT_TOPIC_ID,
+                text=directory_text,
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
+            directory_id = int(directory.message_id)
+            _set_event_meta("events_directory_message_id", directory_id)
 
         logger.info(
-            "Independent Events chronological rebuild complete | count=%s",
-            len(staged),
+            "Events directory refreshed | approved=%s | expired=%s | "
+            "existing flyers preserved | directory_message=%s",
+            len(rows), len(expired_rows), directory_id,
         )
 
 
