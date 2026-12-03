@@ -144,6 +144,7 @@ def install_application(application):
         __import__("telegram.ext", fromlist=["filters"]).filters.TEXT & ~__import__("telegram.ext", fromlist=["filters"]).filters.COMMAND,
         handle_event_topic_text,
     )
-    handlers = application.handlers.setdefault(0, [])
-    handlers.insert(0, handler)
+    # Run before Event OCR's text handler so a flyer reply is preserved
+    # as discussion and can never be consumed as a private-form field.
+    application.add_handler(handler, group=-40)
     application._melanated_event_text_guard_installed = True
