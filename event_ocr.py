@@ -2050,14 +2050,45 @@ async def _republish_events_in_date_order(context, force=False):
 ARIZONA_TZ = ZoneInfo("America/Phoenix")
 
 
+# One confirmed legacy flyer that predates/has no matching submission row.
+# Telegram's Bot API cannot enumerate historical topic messages, so only
+# explicitly identified orphan posts can be cleaned up outside the database.
+LEGACY_EXPIRED_EVENT_MESSAGE_IDS = (16658,)
+
+
 async def remove_expired_events(context):
-    """Remove approved Event flyers at midnight Arizona time after their event date."""
+    """Remove past approved Event flyers; events dated today remain active."""
     today = datetime.now(ARIZONA_TZ).date()
     rows = _approved_rows()
     expired = []
 
+    # Clean up confirmed legacy/orphan flyer posts once. The DB metadata flag
+    # prevents repeated delete attempts after a successful removal.
+    for message_id in LEGACY_EXPIRED_EVENT_MESSAGE_IDS:
+        meta_key = f"legacy_expired_event_message_{message_id}"
+        if _get_event_meta(meta_key):
+            continue
+        try:
+            await context.bot.delete_message(
+                chat_id=EVENT_CHAT_ID,
+                message_id=int(message_id),
+            )
+            _set_event_meta(meta_key, "deleted")
+            logger.info("Legacy expired Event flyer deleted | message=%s", message_id)
+        except BadRequest as exc:
+            error_text = str(exc).lower()
+            if "message to delete not found" in error_text or "message not found" in error_text:
+                _set_event_meta(meta_key, "already_gone")
+                logger.info("Legacy expired Event flyer already gone | message=%s", message_id)
+            else:
+                logger.warning("Could not delete legacy expired Event flyer | message=%s | error=%s", message_id, exc)
+        except TelegramError as exc:
+            logger.warning("Could not delete legacy expired Event flyer | message=%s | error=%s", message_id, exc)
+
     for row in rows:
         event_date = _parse_event_end_date(_fields(row).get("date"))
+        # Keep events happening today and all future events. If a date cannot
+        # be parsed, leave it untouched rather than risk deleting a valid post.
         if event_date is None or event_date >= today:
             continue
 
@@ -2086,16 +2117,12 @@ async def remove_expired_events(context):
     if expired:
         # Keep the date-sorted directory synchronized after flyer expiry.
         await _republish_events_in_date_order(context)
-        logger.info(
-            "Expired Event cleanup complete | removed=%s | topic=%s",
-            len(expired),
-            EVENT_TOPIC_ID,
-        )
-    else:
-        logger.info(
-            "Expired Event cleanup complete | removed=0 | topic=%s",
-            EVENT_TOPIC_ID,
-        )
+    logger.info(
+        "Expired Event cleanup complete | removed=%s | today=%s | topic=%s",
+        len(expired),
+        today.isoformat(),
+        EVENT_TOPIC_ID,
+    )
 
 
 def schedule_expired_event_cleanup(application):
@@ -2108,9 +2135,8 @@ def schedule_expired_event_cleanup(application):
     for job in job_queue.get_jobs_by_name("event-ocr-expired-cleanup"):
         job.schedule_removal()
 
-    # Check shortly after startup, then re-check hourly. The cleanup itself
-    # compares the Event date against the current Arizona date, so an Event
-    # disappears on the first check after its date has passed.
+    # Run shortly after startup, then hourly. The Arizona-date comparison
+    # preserves events dated today and all future events.
     job_queue.run_repeating(
         remove_expired_events,
         interval=3600,
