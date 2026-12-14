@@ -1,6 +1,7 @@
 """Initial desktop shell for DexScript AI."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from PySide6.QtCore import Qt
@@ -8,11 +9,12 @@ from PySide6.QtGui import QAction, QFont
 from PySide6.QtWidgets import (
     QComboBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel,
     QLineEdit, QMainWindow, QMessageBox, QPushButton, QPlainTextEdit,
-    QTabWidget, QVBoxLayout, QWidget,
+    QListWidget, QTabWidget, QVBoxLayout, QWidget, QInputDialog,
 )
 
 from ..hardware import detect_hardware
 from ..local_ai import LocalAIError, OllamaClient
+from ..storage import ProjectStore, data_directory
 from ..translation import TranslationUnavailable, available_languages, translate_text
 
 
@@ -23,10 +25,11 @@ class MainWindow(QMainWindow):
         self.resize(1180, 780)
         self.hardware = detect_hardware()
         self.ai = OllamaClient()
-        self.model_name = ""
+        self.store = ProjectStore()
         self._build_ui()
         self._apply_theme()
         self.refresh_models()
+        self.refresh_projects()
 
     def _build_ui(self):
         central = QWidget()
@@ -133,10 +136,15 @@ class MainWindow(QMainWindow):
         self.code_editor.setFont(QFont("Consolas", 10))
         editor_layout.addWidget(self.code_editor)
         bottom = QHBoxLayout()
-        for label, slot in [("Export…", self.export_code), ("Clear", self.clear_code)]:
-            button = QPushButton(label)
-            button.clicked.connect(slot)
-            bottom.addWidget(button)
+        save_button = QPushButton("Save project")
+        save_button.clicked.connect(self.save_project)
+        bottom.addWidget(save_button)
+        export_button = QPushButton("Export…")
+        export_button.clicked.connect(self.export_code)
+        bottom.addWidget(export_button)
+        clear_button = QPushButton("Clear")
+        clear_button.clicked.connect(self.clear_code)
+        bottom.addWidget(clear_button)
         bottom.addStretch()
         editor_layout.addLayout(bottom)
         layout.addWidget(editor_panel, 1)
@@ -177,13 +185,22 @@ class MainWindow(QMainWindow):
     def _projects_tab(self):
         page = QWidget()
         layout = QVBoxLayout(page)
-        panel, inner = self._panel("Local projects", "Project files and exports are stored locally. Project organization is being expanded.")
-        inner.addWidget(QLabel("Create a project folder or export your current work from Code Studio."))
+        panel, inner = self._panel("Local projects", "Projects are stored in a local SQLite database on this computer.")
+        self.project_list = QListWidget()
+        inner.addWidget(self.project_list)
+        buttons = QHBoxLayout()
+        refresh = QPushButton("Refresh")
+        refresh.clicked.connect(self.refresh_projects)
+        buttons.addWidget(refresh)
+        open_button = QPushButton("Open selected")
+        open_button.clicked.connect(self.open_project)
+        buttons.addWidget(open_button)
+        buttons.addStretch()
+        inner.addLayout(buttons)
         open_folder = QPushButton("Open DexScript data folder")
         open_folder.clicked.connect(self.open_data_folder)
         inner.addWidget(open_folder)
-        layout.addWidget(panel)
-        layout.addStretch()
+        layout.addWidget(panel, 1)
         return page
 
     def _settings_tab(self):
@@ -213,13 +230,9 @@ class MainWindow(QMainWindow):
             self.code_model.addItems(models)
             self.model_status.setText(f"Local AI available. {len(models)} model(s) detected.")
             self.status.setText("LOCAL AI READY")
-            if models:
-                self.model_name = models[0]
         except LocalAIError as exc:
-            if hasattr(self, "code_model"):
-                self.code_model.clear()
-            if hasattr(self, "model_status"):
-                self.model_status.setText(str(exc))
+            self.code_model.clear()
+            self.model_status.setText(str(exc))
             self.status.setText("LOCAL AI NOT DETECTED")
 
     def generate_code(self):
@@ -250,6 +263,37 @@ class MainWindow(QMainWindow):
         except TranslationUnavailable as exc:
             QMessageBox.information(self, "Offline translation unavailable", str(exc))
 
+    def save_project(self):
+        content = self.code_editor.toPlainText()
+        if not content.strip():
+            QMessageBox.information(self, "DexScript AI", "There is no code to save yet.")
+            return
+        name, accepted = QInputDialog.getText(self, "Save project", "Project name:")
+        if accepted:
+            project_id = self.store.save(name or "Untitled", "code", content)
+            self.refresh_projects()
+            QMessageBox.information(self, "Project saved", f"Saved local project #{project_id}.")
+
+    def refresh_projects(self):
+        if not hasattr(self, "project_list"):
+            return
+        self.project_list.clear()
+        for project in self.store.list_projects():
+            self.project_list.addItem(f"{project['id']} | {project['name']} | {project['kind']} | {project['updated_at']}")
+
+    def open_project(self):
+        item = self.project_list.currentItem()
+        if item is None:
+            return
+        try:
+            project_id = int(item.text().split("|", 1)[0].strip())
+        except ValueError:
+            return
+        project = self.store.get(project_id)
+        if project:
+            self.code_editor.setPlainText(project["content"])
+            self.tabs.setCurrentIndex(1)
+
     def export_code(self):
         path, _ = QFileDialog.getSaveFileName(
             self, "Export code", str(Path.home() / "script.ps1"),
@@ -263,11 +307,11 @@ class MainWindow(QMainWindow):
         self.code_editor.clear()
 
     def open_data_folder(self):
-        import os
-        from pathlib import Path
-        folder = Path.home() / "Documents" / "DexScript AI"
-        folder.mkdir(parents=True, exist_ok=True)
-        os.startfile(str(folder))
+        folder = data_directory()
+        if os.name == "nt":
+            os.startfile(str(folder))
+        else:
+            QMessageBox.information(self, "Data folder", str(folder))
 
     def _apply_theme(self):
         self.setStyleSheet("""
@@ -281,7 +325,7 @@ class MainWindow(QMainWindow):
             QLabel#heading { font-size: 14pt; font-weight: 650; color: #ffffff; }
             QLabel#muted { color: #9ca3af; }
             QLabel#status { color: #86efac; font-weight: 700; padding: 7px; }
-            QPlainTextEdit, QLineEdit, QComboBox { background: #0b1220; border: 1px solid #34445c; border-radius: 6px; padding: 8px; selection-background-color: #365a88; }
+            QPlainTextEdit, QLineEdit, QComboBox, QListWidget { background: #0b1220; border: 1px solid #34445c; border-radius: 6px; padding: 8px; selection-background-color: #365a88; }
             QPushButton { background: #315d91; border: 0; border-radius: 6px; padding: 9px 14px; color: white; font-weight: 600; }
             QPushButton:hover { background: #3e73ad; }
             QPushButton:pressed { background: #24466e; }
