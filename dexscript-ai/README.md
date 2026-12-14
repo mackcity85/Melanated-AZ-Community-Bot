@@ -9,7 +9,7 @@ This repository contains the initial desktop foundation. It is designed to run o
 Included in this first milestone:
 - PySide6 desktop interface with Code Studio, Translator, Projects, and Settings views.
 - Hardware and operating-system detection.
-- SQLite project/history storage.
+- SQLite project storage.
 - Optional connection to a locally installed Ollama instance.
 - Optional offline translation through Argos Translate when language packages are installed.
 - Code export and portable launch script.
@@ -46,9 +46,9 @@ DexScript AI sends prompts only to that local endpoint when the user chooses a l
 
 Install Argos Translate and download the required language packages while online. Once packages are installed, translation can run locally. The app reports when a language pair is unavailable rather than silently sending text to a cloud service.
 
-## Build a Windows executable
+## Build portable and installer editions
 
-Use the included `build_windows.ps1` on a Windows build machine. PyInstaller is used to create an application folder. A portable ZIP can be made from that folder. A signed installer can be added in a later release.
+Use the included `build_windows.ps1` on a Windows build machine. The script runs the unit tests, builds the application folder with PyInstaller, and creates `dist/DexScriptAI-Portable.zip`. If Inno Setup is installed and `ISCC.exe` is on PATH, it also creates a per-user Windows installer. The installer is unsigned in this initial milestone.
 
 ## Safety
 
@@ -62,3 +62,8 @@ Generated scripts are displayed for review and are never executed automatically.
 4. Local speech recognition and text-to-speech.
 5. Portable ZIP and signed installer packaging.
 6. Compatibility testing on low-memory and CPU-only Windows machines.
+
+
+## Current limitations
+
+This is the first implementation milestone, not a finished release. Speech recognition and text-to-speech are not included yet. Script conversion, explanation, and debugging can be requested through the local coding model prompt, but dedicated guided workflows are planned. The executable and installer must be built and tested on Windows; a GitHub source commit alone does not constitute a tested Windows binary.
