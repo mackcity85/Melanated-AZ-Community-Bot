@@ -687,13 +687,51 @@ def get_birthday(user_id, chat_id):
         conn.close()
 
 def get_birthdays_for_date(birthday):
+    """
+    Return birthdays matching MM/DD regardless of legacy formatting.
+
+    Older entries may contain unpadded values (e.g. 2/3), hyphens,
+    surrounding whitespace, or a full date with a year. Normalize both
+    the requested date and stored values so a formatting difference cannot
+    silently suppress a birthday announcement.
+    """
+    def month_day(value):
+        if value is None:
+            return None
+        value = str(value).strip().replace("-", "/")
+        parts = value.split("/")
+        if len(parts) < 2:
+            return None
+        try:
+            month = int(parts[0].strip())
+            day = int(parts[1].strip())
+            if not (1 <= month <= 12 and 1 <= day <= 31):
+                return None
+            return (month, day)
+        except (TypeError, ValueError):
+            return None
+
+    target = month_day(birthday)
+    if target is None:
+        return []
+
     conn = get_connection()
     try:
         rows = conn.execute(
-            "SELECT * FROM birthdays WHERE birthday=? ORDER BY display_name COLLATE NOCASE",
-            (birthday,)
+            "SELECT * FROM birthdays"
         ).fetchall()
-        return [dict(r) for r in rows]
+
+        matches = [
+            dict(row) for row in rows
+            if month_day(row["birthday"]) == target
+        ]
+        matches.sort(
+            key=lambda row: (
+                (row.get("display_name") or "").casefold(),
+                (row.get("username") or "").casefold(),
+            )
+        )
+        return matches
     finally:
         conn.close()
 
