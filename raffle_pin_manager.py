@@ -71,9 +71,8 @@ async def _remove_pinned_raffle(context, state):
     message_id = int(state.get("message_id") or 0)
     if not message_id:
         _clear_state(); return
+    # Preserve the original raffle post after the draw; only remove its active pin.
     try: await context.bot.unpin_chat_message(chat_id=chat_id, message_id=message_id)
-    except TelegramError: pass
-    try: await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
     except TelegramError: pass
     _clear_state()
 
@@ -209,11 +208,11 @@ async def _finish_expired_raffle(context, raffle):
         try:
             await context.bot.send_message(chat_id=chat_id, message_thread_id=RAFFLE_TOPIC_ID, text=("⚠️ <b>RAFFLE CLOSED</b>\n\n" f"🎁 <b>Prize:</b> {html_escape(raffle.get('prize') or 'Raffle')}\n\nNo approved entries were received."), parse_mode="HTML")
         except TelegramError: pass
-    if state and int(state.get("raffle_id") or 0) == raffle_id: await _remove_pinned_raffle(context, state)
+    if state and int(state.get("raffle_id") or 0) == raffle_id:
+        await _remove_pinned_raffle(context, state)
     elif message_id:
+        # Keep the original raffle post available for members to review.
         try: await context.bot.unpin_chat_message(chat_id=chat_id, message_id=message_id)
-        except TelegramError: pass
-        try: await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
         except TelegramError: pass
     await _remove_main_chat_navigation(context)
 
