@@ -848,8 +848,24 @@ async def auto_draw_raffle(context):
                 "Automatic raffle draw announcement failed | raffle=%s | destination=%s | chat=%s | topic=%s",
                 raffle["id"], destination, chat_id, topic_id,
             )
+    if entries:
+        try:
+            await context.bot.send_message(
+                chat_id=int(winner["user_id"]),
+                text=(
+                    "🎉 <b>CONGRATULATIONS!</b> 🎉\\n\\n"
+                    "You won the Melanated AZ raffle!\\n\\n"
+                    f"🎁 <b>Prize:</b> {html.escape(str(raffle.get('prize') or 'Raffle'))}\\n"
+                    f"🆔 <b>Winning Entry:</b> <code>{int(winner['id'])}</code>\\n\\n"
+                    "An administrator will contact you regarding your prize."
+                ),
+                parse_mode=ParseMode.HTML,
+            )
+            logger.info("Automatic raffle winner notified privately | raffle=%s | user=%s", raffle["id"], winner["user_id"])
+        except TelegramError:
+            logger.warning("Automatic winner selected but private notification could not be delivered | raffle=%s | user=%s", raffle["id"], winner.get("user_id"))
     # Only advance the queue after the current raffle has been closed and its
-    # winner/no-entry result has been determined and both announcements attempted.
+    # winner/no-entry result has been determined and all announcements attempted.
     await launch_next_queued_raffle(context)
 
 
@@ -1707,34 +1723,60 @@ async def draw_raffle(update, context):
         if query: await query.answer("No approved entries.", show_alert=True)
         elif message: await message.reply_text("⚠️ There are no approved entries.")
         return
+
     winner = random.choice(entries)
     close_raffle(raffle["id"])
-    text = (
-        "🎉 <b>RAFFLE WINNER!</b>\n\n"
-        f"🎁 <b>Prize:</b> {html.escape(str(raffle.get('prize') or 'Raffle'))}\n\n"
-        f"🏆 <b>Winner:</b> {html.escape(display_user(winner))}\n"
-        f"🆔 <b>Entry:</b> <code>{int(winner['id'])}</code>\n\n"
+    winner_text = (
+        "🎉 <b>RAFFLE WINNER!</b> 🎉\\n\\n"
+        f"🎁 <b>Prize:</b> {html.escape(str(raffle.get('prize') or 'Raffle'))}\\n"
+        f"🏆 <b>Winner:</b> {html.escape(display_user(winner))}\\n"
+        f"🆔 <b>Winning Entry:</b> <code>{int(winner['id'])}</code>\\n\\n"
         "🎉 Congratulations!"
     )
     if query: await query.answer("Winner selected!")
+
+    # Announce in the raffle topic and the main group, avoiding duplicate destinations.
+    destinations = [
+        (int(RAFFLE_CHAT_ID), RAFFLE_TOPIC_ID, "raffle_topic"),
+        (int(MAIN_GROUP_ID or RAFFLE_CHAT_ID), None, "main_group"),
+    ]
+    sent = set()
+    public_success = False
+    for chat_id, topic_id, destination in destinations:
+        key = (chat_id, topic_id)
+        if key in sent: continue
+        sent.add(key)
+        try:
+            kwargs = {"chat_id": chat_id, "text": winner_text, "parse_mode": ParseMode.HTML}
+            if topic_id is not None: kwargs["message_thread_id"] = topic_id
+            await context.bot.send_message(**kwargs)
+            public_success = True
+            logger.info("MANUAL RAFFLE WINNER ANNOUNCEMENT SENT | raffle=%s | destination=%s", raffle["id"], destination)
+        except TelegramError:
+            logger.exception("Manual raffle winner announcement failed | raffle=%s | destination=%s", raffle["id"], destination)
+
+    # Send a private congratulations message to the selected winner.
     try:
         await context.bot.send_message(
-            chat_id=int(RAFFLE_CHAT_ID),
-            message_thread_id=RAFFLE_TOPIC_ID,
-            text=text,
+            chat_id=int(winner["user_id"]),
+            text=(
+                "🎉 <b>CONGRATULATIONS!</b> 🎉\\n\\n"
+                "You won the Melanated AZ raffle!\\n\\n"
+                f"🎁 <b>Prize:</b> {html.escape(str(raffle.get('prize') or 'Raffle'))}\\n"
+                f"🆔 <b>Winning Entry:</b> <code>{int(winner['id'])}</code>\\n\\n"
+                "An administrator will contact you regarding your prize."
+            ),
             parse_mode=ParseMode.HTML,
         )
-        logger.info(
-            "Manual raffle winner announced in Raffles & Giveaways topic | raffle=%s | topic=%s",
-            raffle["id"], RAFFLE_TOPIC_ID,
-        )
-        target = query.message if query else message
-        if target:
-            await target.reply_text("✅ Winner announced in the Raffles & Giveaways topic.", parse_mode=ParseMode.HTML)
+        logger.info("Manual raffle winner notified privately | raffle=%s | user=%s", raffle["id"], winner["user_id"])
     except TelegramError:
-        logger.exception("Manual raffle winner announcement failed | raffle=%s", raffle["id"])
-        target = query.message if query else message
-        if target:
-            await target.reply_text("⚠️ Winner was selected, but the public announcement could not be sent. Check Render logs.")
-    finally:
-        await launch_next_queued_raffle(context)
+        logger.warning("Winner selected but private notification could not be delivered | raffle=%s | user=%s", raffle["id"], winner.get("user_id"))
+
+    target = query.message if query else message
+    if target:
+        await target.reply_text(
+            "✅ Winner selected. Public winner announcements were sent."
+            if public_success else
+            "⚠️ Winner selected, but public announcements could not be sent. Check Render logs."
+        )
+    await launch_next_queued_raffle(context)
