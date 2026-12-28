@@ -2108,47 +2108,26 @@ async def _republish_events_in_date_order(context, force=False):
             directory_lines.append("There are no upcoming approved events right now.")
 
         directory_text = "\n".join(directory_lines)
-        directory_id = _get_event_meta("events_directory_message_id")
+        # Telegram edits do not move a message to the bottom of a topic.
+        # Publish a fresh directory on each refresh so it is the latest visible
+        # message, then retire the previous directory and pin the new one.
+        previous_directory_id = _get_event_meta("events_directory_message_id")
+        directory = await context.bot.send_message(
+            chat_id=EVENT_CHAT_ID,
+            message_thread_id=EVENT_TOPIC_ID,
+            text=directory_text,
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+        directory_id = int(directory.message_id)
+        _set_event_meta("events_directory_message_id", directory_id)
 
-        if directory_id:
-            try:
-                await context.bot.edit_message_text(
-                    chat_id=EVENT_CHAT_ID,
-                    message_id=int(directory_id),
-                    text=directory_text,
-                    parse_mode="HTML",
-                    disable_web_page_preview=True,
-                )
-            except BadRequest as exc:
-                error_text = str(exc).lower()
-                if "message is not modified" in error_text or "message not modified" in error_text:
-                    pass
-                elif (
-                    "message to edit not found" in error_text
-                    or "message not found" in error_text
-                    or "message_id_invalid" in error_text
-                ):
-                    directory_id = None
-                else:
-                    raise
-
-        if not directory_id:
-            directory = await context.bot.send_message(
-                chat_id=EVENT_CHAT_ID,
-                message_thread_id=EVENT_TOPIC_ID,
-                text=directory_text,
-                parse_mode="HTML",
-                disable_web_page_preview=True,
-            )
-            directory_id = int(directory.message_id)
-            _set_event_meta("events_directory_message_id", directory_id)
-
-        # Keep the canonical Upcoming Events directory pinned in the Events topic.
-        # Pinning an already-pinned message is safe and also repairs manual unpins.
+        # Pin the new directory before removing the old one, so a failed pin
+        # never leaves the topic without its canonical pinned event list.
         try:
             await context.bot.pin_chat_message(
                 chat_id=EVENT_CHAT_ID,
-                message_id=int(directory_id),
+                message_id=directory_id,
                 disable_notification=True,
             )
             logger.info(
@@ -2156,11 +2135,37 @@ async def _republish_events_in_date_order(context, force=False):
                 EVENT_TOPIC_ID, directory_id,
             )
         except TelegramError:
-            # Do not roll back an otherwise successful event approval or refresh.
             logger.exception(
-                "Upcoming Events directory updated but pin failed | topic=%s | message=%s",
+                "Upcoming Events directory posted but pin failed | topic=%s | message=%s",
                 EVENT_TOPIC_ID, directory_id,
             )
+
+        if previous_directory_id and int(previous_directory_id) != directory_id:
+            try:
+                await context.bot.unpin_chat_message(
+                    chat_id=EVENT_CHAT_ID,
+                    message_id=int(previous_directory_id),
+                )
+            except TelegramError:
+                logger.info(
+                    "Previous Upcoming Events directory was already unpinned | message=%s",
+                    previous_directory_id,
+                )
+            try:
+                await context.bot.delete_message(
+                    chat_id=EVENT_CHAT_ID,
+                    message_id=int(previous_directory_id),
+                )
+                logger.info(
+                    "Previous Upcoming Events directory retired | message=%s",
+                    previous_directory_id,
+                )
+            except TelegramError:
+                logger.warning(
+                    "Could not delete previous Upcoming Events directory | message=%s",
+                    previous_directory_id,
+                    exc_info=True,
+                )
 
         logger.info(
             "Events directory refreshed | approved=%s | expired=%s | "
