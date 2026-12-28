@@ -1481,7 +1481,7 @@ def _admin_date_calendar(submission_id, year, month):
             InlineKeyboardButton(f"{calendar.month_name[month]} {year}", callback_data=f"event_ocr_admin_calendar_{submission_id}_{year}_{month}"),
             InlineKeyboardButton("▶️", callback_data=f"event_ocr_admin_calendar_{submission_id}_{next_year}_{next_month}"),
         ],
-        [InlineKeyboardButton(day, callback_data="event_ocr_admin_calendar_noop") for day in ("Mo", "Tu", "We", "Th", "Fr", "Sa", "Su")],
+        [InlineKeyboardButton(day, callback_data=f"event_ocr_admin_calendar_{submission_id}_{year}_{month}") for day in ("Mo", "Tu", "We", "Th", "Fr", "Sa", "Su")],
     ]
     for week in calendar.monthcalendar(year, month):
         row = []
@@ -1490,7 +1490,7 @@ def _admin_date_calendar(submission_id, year, month):
                 chosen = datetime(year, month, day).date()
                 row.append(InlineKeyboardButton(str(day), callback_data=f"event_ocr_admin_day_{submission_id}_{chosen.strftime('%Y%m%d')}"))
             else:
-                row.append(InlineKeyboardButton("·", callback_data="event_ocr_admin_calendar_noop"))
+                row.append(InlineKeyboardButton("·", callback_data=f"event_ocr_admin_calendar_{submission_id}_{year}_{month}"))
         rows.append(row)
     return InlineKeyboardMarkup(rows)
 
