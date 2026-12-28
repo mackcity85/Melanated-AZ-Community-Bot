@@ -1778,7 +1778,19 @@ def _parse_event_date(raw):
     if month_match:
         tail = cleaned[month_match.end():]
         year_match = re.search(r"\b(20\d{2}|19\d{2})\b", tail)
-        year = int(year_match.group(1)) if year_match else datetime.now(ARIZONA_TZ).year
+        if year_match:
+            year = int(year_match.group(1))
+        else:
+            today = datetime.now(ARIZONA_TZ).date()
+            year = today.year
+            for month_format in ("%B %d %Y", "%b %d %Y"):
+                try:
+                    candidate_date = datetime.strptime(f"{month_match.group(1)} {month_match.group(2)} {year}", month_format).date()
+                    if candidate_date < today:
+                        year += 1
+                    break
+                except ValueError:
+                    continue
         candidate = f"{month_match.group(1)} {month_match.group(2)}, {year}"
         for fmt in ("%B %d, %Y", "%b %d, %Y"):
             try:
@@ -1797,7 +1809,13 @@ def _parse_event_date(raw):
             if year < 100:
                 year += 2000 if year < 70 else 1900
         else:
-            year = datetime.now(ARIZONA_TZ).year
+            today = datetime.now(ARIZONA_TZ).date()
+            year = today.year
+            try:
+                if datetime(year, int(month), int(day)).date() < today:
+                    year += 1
+            except ValueError:
+                pass
         try:
             return datetime(int(year), int(month), int(day)).date()
         except ValueError:
