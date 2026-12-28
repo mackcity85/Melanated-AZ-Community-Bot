@@ -520,6 +520,10 @@ def _format_fields(fields):
 
     for key in FIELD_ORDER:
         value = fields.get(key)
+        if key == "date" and value:
+            parsed_date = _parse_event_date(value)
+            if parsed_date:
+                value = f"{parsed_date.strftime('%B')} {parsed_date.day}, {parsed_date.year}"
         if key == "website" and value:
             safe = html.escape(str(value), quote=True)
             visible = html.escape(str(value))
