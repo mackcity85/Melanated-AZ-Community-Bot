@@ -1729,13 +1729,14 @@ def _parse_event_date(raw):
         except ValueError:
             pass
 
-    # Month/day without a year: assume the current Arizona year.
+    # Month/day without a year: use the next occurrence in Arizona time.
+    today = datetime.now(ARIZONA_TZ).date()
     for fmt in ("%B %d", "%b %d", "%m/%d", "%m-%d"):
         try:
-            return datetime.strptime(
-                f"{cleaned} {datetime.now(ARIZONA_TZ).year}",
-                f"{fmt} %Y",
-            ).date()
+            candidate = datetime.strptime(f"{cleaned} {today.year}", f"{fmt} %Y").date()
+            if candidate < today:
+                candidate = datetime.strptime(f"{cleaned} {today.year + 1}", f"{fmt} %Y").date()
+            return candidate
         except ValueError:
             pass
 
