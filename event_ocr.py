@@ -1478,7 +1478,7 @@ def _admin_date_calendar(submission_id, year, month):
     rows = [
         [
             InlineKeyboardButton("◀️", callback_data=f"event_ocr_admin_calendar_{submission_id}_{prev_year}_{prev_month}"),
-            InlineKeyboardButton(f"{calendar.month_name[month]} {year}", callback_data="event_ocr_admin_calendar_noop"),
+            InlineKeyboardButton(f"{calendar.month_name[month]} {year}", callback_data=f"event_ocr_admin_calendar_{submission_id}_{year}_{month}"),
             InlineKeyboardButton("▶️", callback_data=f"event_ocr_admin_calendar_{submission_id}_{next_year}_{next_month}"),
         ],
         [InlineKeyboardButton(day, callback_data="event_ocr_admin_calendar_noop") for day in ("Mo", "Tu", "We", "Th", "Fr", "Sa", "Su")],
@@ -1502,7 +1502,8 @@ async def handle_event_admin_callback(update, context):
     if not query or not user:
         return
 
-    if (data == "event_ocr_admin_calendar_noop"):
+    data = query.data or ""
+    if data == "event_ocr_admin_calendar_noop":
         await query.answer()
         return
     match = re.fullmatch(
