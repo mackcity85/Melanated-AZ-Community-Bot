@@ -2036,6 +2036,25 @@ async def _republish_events_in_date_order(context, force=False):
             directory_id = int(directory.message_id)
             _set_event_meta("events_directory_message_id", directory_id)
 
+        # Keep the canonical Upcoming Events directory pinned in the Events topic.
+        # Pinning an already-pinned message is safe and also repairs manual unpins.
+        try:
+            await context.bot.pin_chat_message(
+                chat_id=EVENT_CHAT_ID,
+                message_id=int(directory_id),
+                disable_notification=True,
+            )
+            logger.info(
+                "Upcoming Events directory pinned | topic=%s | message=%s",
+                EVENT_TOPIC_ID, directory_id,
+            )
+        except TelegramError:
+            # Do not roll back an otherwise successful event approval or refresh.
+            logger.exception(
+                "Upcoming Events directory updated but pin failed | topic=%s | message=%s",
+                EVENT_TOPIC_ID, directory_id,
+            )
+
         logger.info(
             "Events directory refreshed | approved=%s | expired=%s | "
             "existing flyers preserved | directory_message=%s",
