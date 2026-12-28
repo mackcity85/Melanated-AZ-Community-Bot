@@ -104,7 +104,7 @@ def _get_submission(submission_id):
         ).fetchone()
 
 
-def _update_submission(submission_id, *, fields=None, status=None, admin_message_id=None, admin_details_message_id=None):
+def _update_submission(submission_id, *, fields=None, status=None, admin_message_id=None, admin_details_message_id=None, published_message_id=None):
     row = _get_submission(submission_id)
     if not row:
         return
@@ -122,6 +122,9 @@ def _update_submission(submission_id, *, fields=None, status=None, admin_message
     if admin_details_message_id is not None:
         sets.append("admin_details_message_id=?")
         values.append(admin_details_message_id)
+    if published_message_id is not None:
+        sets.append("published_message_id=?")
+        values.append(published_message_id)
     sets.append("updated_at=?")
     values.append(_now())
     values.append(submission_id)
@@ -697,8 +700,16 @@ async def handle_event_admin_callback(update, context):
                 caption=caption,
                 parse_mode="HTML",
             )
-        _update_submission(submission_id, status="approved")
-        await _republish_events_in_date_order(context)
+        # Save the flyer ID first, then refresh the canonical Upcoming Events
+        # directory. The independent OCR publisher edits this flyer in place and
+        # updates/pins the single directory message without deleting other flyers.
+        _update_submission(
+            submission_id,
+            status="approved",
+            published_message_id=published.message_id,
+        )
+        from event_ocr import _republish_events_in_date_order as refresh_events_directory
+        await refresh_events_directory(context)
         try:
             await query.edit_message_text(
                 "✅ <b>EVENT APPROVED & PUBLISHED</b>\n\n"
