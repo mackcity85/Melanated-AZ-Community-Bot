@@ -28,6 +28,7 @@ import logging
 import os
 import re
 import asyncio
+import calendar
 import sqlite3
 from datetime import datetime, time
 from zoneinfo import ZoneInfo
@@ -1468,6 +1469,32 @@ async def _remove_approved_event(context, submission_id):
     return True
 
 
+def _admin_date_calendar(submission_id, year, month):
+    """Build an admin-only inline calendar for selecting an event date."""
+    month = max(1, min(12, int(month)))
+    year = max(2020, min(2100, int(year)))
+    prev_year, prev_month = (year, month - 1) if month > 1 else (year - 1, 12)
+    next_year, next_month = (year, month + 1) if month < 12 else (year + 1, 1)
+    rows = [
+        [
+            InlineKeyboardButton("◀️", callback_data=f"event_ocr_admin_calendar_{submission_id}_{prev_year}_{prev_month}"),
+            InlineKeyboardButton(f"{calendar.month_name[month]} {year}", callback_data="event_ocr_admin_calendar_noop"),
+            InlineKeyboardButton("▶️", callback_data=f"event_ocr_admin_calendar_{submission_id}_{next_year}_{next_month}"),
+        ],
+        [InlineKeyboardButton(day, callback_data="event_ocr_admin_calendar_noop") for day in ("Mo", "Tu", "We", "Th", "Fr", "Sa", "Su")],
+    ]
+    for week in calendar.monthcalendar(year, month):
+        row = []
+        for day in week:
+            if day:
+                chosen = datetime(year, month, day).date()
+                row.append(InlineKeyboardButton(str(day), callback_data=f"event_ocr_admin_day_{submission_id}_{chosen.strftime('%Y%m%d')}"))
+            else:
+                row.append(InlineKeyboardButton("·", callback_data="event_ocr_admin_calendar_noop"))
+        rows.append(row)
+    return InlineKeyboardMarkup(rows)
+
+
 async def handle_event_admin_callback(update, context):
     query = update.callback_query
     user = update.effective_user
@@ -1475,9 +1502,12 @@ async def handle_event_admin_callback(update, context):
     if not query or not user:
         return
 
+    if (data == "event_ocr_admin_calendar_noop"):
+        await query.answer()
+        return
     match = re.fullmatch(
-        r"event_ocr_admin_(edit|remove(?:_confirm|_cancel)?|approve|deny)(?:_(event|date|time|location|price|website))?_(\d+)",
-        query.data or "",
+        r"event_ocr_admin_(edit|calendar|day|remove(?:_confirm|_cancel)?|approve|deny)(?:_(event|date|time|location|price|website))?_(\d+)(?:_(\d{4})_(\d{1,2})|_(\d{8}))?",
+        data,
     )
     if not match:
         return
@@ -1485,6 +1515,9 @@ async def handle_event_admin_callback(update, context):
     action = match.group(1)
     field_name = match.group(2)
     submission_id = int(match.group(3))
+    calendar_year = int(match.group(4)) if match.group(4) else None
+    calendar_month = int(match.group(5)) if match.group(5) else None
+    selected_day = match.group(6)
 
     try:
         from admin import is_admin
@@ -1501,6 +1534,42 @@ async def handle_event_admin_callback(update, context):
 
     if not row:
         await query.answer("Event submission not found.", show_alert=True)
+        return
+
+    if action == "calendar":
+        if row["status"] not in {"pending_admin", "approved", "expired", "member_input", "awaiting_confirmation", "admin_send_failed"}:
+            await query.answer("This Event is no longer editable.", show_alert=True)
+            return
+        now = datetime.now(ARIZONA_TZ)
+        await query.answer()
+        await query.edit_message_text(
+            "📅 <b>SELECT EVENT DATE</b>\nChoose the correct date.",
+            parse_mode="HTML",
+            reply_markup=_admin_date_calendar(submission_id, calendar_year or now.year, calendar_month or now.month),
+        )
+        return
+
+    if action == "day":
+        if row["status"] not in {"pending_admin", "approved", "expired", "member_input", "awaiting_confirmation", "admin_send_failed"}:
+            await query.answer("This Event is no longer editable.", show_alert=True)
+            return
+        try:
+            chosen = datetime.strptime(selected_day or "", "%Y%m%d").date()
+        except ValueError:
+            await query.answer("Invalid calendar date.", show_alert=True)
+            return
+        fields = _fields(row)
+        fields["date"] = f"{chosen.strftime('%B')} {chosen.day}, {chosen.year}"
+        new_status = "approved" if row["status"] == "expired" else row["status"]
+        _update_submission(submission_id, fields=fields, status=new_status)
+        await query.answer("Event date saved.")
+        if new_status == "approved":
+            await _republish_events_in_date_order(context)
+        await query.edit_message_text(
+            "✅ <b>EVENT DATE UPDATED</b>\n\n" + _format_fields(fields),
+            parse_mode="HTML",
+            reply_markup=_admin_keyboard(submission_id, approved=(new_status == "approved")),
+        )
         return
 
     if action == "remove":
@@ -1568,11 +1637,25 @@ async def handle_event_admin_callback(update, context):
             "member_input",
             "awaiting_confirmation",
             "admin_send_failed",
+            "expired",
         }:
             await query.answer("This Event is no longer editable.", show_alert=True)
             return
 
         if field_name:
+            if field_name == "date":
+                now = datetime.now(ARIZONA_TZ)
+                await query.answer("Opening date calendar...")
+                try:
+                    await context.bot.send_message(
+                        chat_id=user.id,
+                        text="📅 <b>EDIT EVENT DATE</b>\nSelect the correct date below.",
+                        parse_mode="HTML",
+                        reply_markup=_admin_date_calendar(submission_id, now.year, now.month),
+                    )
+                except TelegramError:
+                    await query.answer("I couldn't message you privately. Start the Melanated AZ Bot first, then try again.", show_alert=True)
+                return
             context.user_data["event_ocr_admin_submission_id"] = submission_id
             context.user_data["event_ocr_admin_waiting_for"] = field_name
             await query.answer(f"Editing {FIELD_LABELS[field_name]}...")
